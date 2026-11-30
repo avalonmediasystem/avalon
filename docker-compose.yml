@@ -85,7 +85,7 @@ services:
       external:
 
   redis: &redis
-    image: valkey/valkey:9.1.3-alpine
+    image: valkey/valkey:9-alpine
     networks:
       internal:
   redis-test:
