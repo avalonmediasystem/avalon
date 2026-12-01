@@ -23,16 +23,20 @@ module Avalon
       return @json_output unless @json_output.nil?
       return @json_output = {} unless valid_content_type?(@media_file)
       ffprobe = Settings&.ffprobe&.path || 'ffprobe'
+      command = [ffprobe]
       # Include authorization headers for cases like Google Drive
-      header = "-headers 'Authorization: #{@media_file.auth_header.fetch('Authorization')}'" if @media_file.auth_header.present?
-      raw_output = `#{ffprobe} #{header} -i "#{@media_file.location}" -v quiet -show_format -show_streams -of json`
-      
-      if raw_output.empty?
-        Rails.logger.error "File processing failed. Please ensure that FFprobe is installed and that the correct path is configured."
-        return @json_output = {}
+      if @media_file.auth_header.present?
+        auth_header = "Authorization: #{@media_file.auth_header.fetch('Authorization')}" if @media_file.auth_header.present?
+        command += ["-headers", auth_header]
       end
+      command += ["-i", @media_file.location, "-v", "quiet", "-show_format", "-show_streams", "-of", "json"]
+      raw_output = IO.popen(command).read
+
       @json_output = JSON.parse(raw_output).deep_symbolize_keys
       @json_output
+    rescue
+      Rails.logger.error "File processing failed. Please ensure that FFprobe is installed and that the correct path is configured."
+      return @json_output = {}
     end
 
     def video_stream
