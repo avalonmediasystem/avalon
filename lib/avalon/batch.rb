@@ -35,17 +35,23 @@ module Avalon
         return found_files
       end
 
-      args = files.collect {|f| f.to_json rescue '' }.join(' ')
+      files_to_check = files.select { |f| f.to_json rescue false }
+      command = [lsof, "-Fcpan0"] + files_to_check
+
       Dir.chdir(base_directory) do
+        io = nil
         begin
           Timeout.timeout(5) do
-            output = `#{lsof} -Fcpan0 #{args}`
+            io = IO.popen(command)
+            output = io.read
             found_files = extract_files_from_lsof_output(output)
           end
         rescue Timeout::Error
           Rails.logger.warn('lsof blocking; continuing without open file checking')
         rescue Errno::E2BIG
           Rails.logger.warn('too many files; continuing without open file checking')
+        rescue
+          Rails.logger.warn("Error running lsof: #{command.join}")
         end
       end
       found_files

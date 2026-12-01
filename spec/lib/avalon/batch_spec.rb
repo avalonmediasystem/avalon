@@ -26,7 +26,7 @@ describe Avalon::Batch do
 
     context "too many arguments" do
       let(:file) { File.absolute_path("spec/fixtures/meow.wav") }
-      let(:files) { Array.new(5000, file) }
+      let(:files) { Array.new(50000, file) }
       subject { Avalon::Batch.find_open_files(files) }
 
       it 'logs an error and moves on' do
@@ -37,7 +37,7 @@ describe Avalon::Batch do
 
     context "no files passed" do
       it "doesn't run lsof" do
-        expect(described_class).not_to receive(:`)
+        expect(IO).not_to receive(:popen)
         subject
       end
     end
@@ -48,7 +48,7 @@ describe Avalon::Batch do
       let(:files) { [good_file, bad_file] }
       subject { Avalon::Batch.find_open_files(files) }
       it "skips bad files" do
-        expect(described_class).to receive(:`).with(match(good_file))
+        expect(IO).to receive(:popen).with(include(good_file))
         subject
       end
     end
