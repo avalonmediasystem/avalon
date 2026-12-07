@@ -43,13 +43,15 @@ module Avalon
     end
 
     def stream_path(path)
-      p = relative_path(path)
-      "#{p.dirname}/#{p.basename(p.extname)}"
+      relative_path(path).to_s
     end
 
     def relative_path(path)
-      content_path = Pathname.new(Settings.streaming.content_path)
-      Pathname.new(path).relative_path_from(content_path)
+      # mapping paths that aren't prefixed with the current streaming content path but possibly older prefixes
+      content_paths = Array(Settings.streaming.content_base_paths) + Array(Settings.streaming.content_path)
+      cp = content_paths.find { |cp| path.starts_with?(cp) }
+      return Pathname.new(path) unless cp.present?
+      Pathname.new(path).relative_path_from(Pathname.new(cp))
     end
   end
 
