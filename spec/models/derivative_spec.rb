@@ -140,6 +140,32 @@ describe Derivative do
         expect(audio_derivative.streaming_url(true)).to eq("#{http_base}/c5e0f8b8-3f69-40de-9524-604f03b5f867/8c871d4b-a9a6-4841-8e2a-dd98cf2ee625/content.mp4.m3u8")
       end
     end
+
+    describe "old location_urls" do
+      let(:old_root)   { '/old/path/to/content' }
+      let(:location)   { "file://#{old_root}/c5e0f8b8-3f69-40de-9524-604f03b5f867/8c871d4b-a9a6-4841-8e2a-dd98cf2ee625/content.mp4" }
+
+      before :each do
+        Avalon::StreamMapper.streaming_server = :generic
+      end
+
+      describe 'with old content location base url configured' do
+        around do |example|
+          content_base_paths = Settings.streaming.content_base_paths
+          Settings.streaming.content_base_paths = [old_root]
+          example.run
+          Settings.streaming.content_base_paths = content_base_paths
+        end
+
+        it "HTTP video" do
+          expect(video_derivative.streaming_url(true)).to eq("#{http_base}/c5e0f8b8-3f69-40de-9524-604f03b5f867/8c871d4b-a9a6-4841-8e2a-dd98cf2ee625/content.mp4.m3u8")
+        end
+
+        it "HTTP audio" do
+          expect(audio_derivative.streaming_url(true)).to eq("#{http_base}/c5e0f8b8-3f69-40de-9524-604f03b5f867/8c871d4b-a9a6-4841-8e2a-dd98cf2ee625/content.mp4.m3u8")
+        end
+      end
+    end
   end
 
   describe "#download_path" do
