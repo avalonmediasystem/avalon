@@ -65,7 +65,11 @@ Unless required by applicable law or agreed to in writing, software distributed
         <div class="row container">
           <div class="col-xs-9">
             <div class="input-group">
-              <input type="text" class="form-control" id="timeline-lti-share-link" value="<%= lti_share_url_for(@timeline) %>" placeholder="<%= lti_share_url_for(@timeline) %>" onClick="this.select();" readonly="readonly">
+              <% if @timeline.visibility == 'private-with-token' %>
+                <input type="text" class="form-control" id="timeline-lti-share-link" value="<%= lti_share_url_for(@timeline, token: @timeline.access_token) %>" placeholder="<%= lti_share_url_for(@timeline, token: @timeline.access_token) %>" onClick="this.select();" readonly="readonly">
+              <% else %>
+                <input type="text" class="form-control" id="timeline-lti-share-link" value="<%= lti_share_url_for(@timeline) %>" placeholder="<%= lti_share_url_for(@timeline) %>" onClick="this.select();" readonly="readonly">
+              <% end %>
               <%= button_tag "Copy", id: 'timeline-lti-share-btn', class: "btn btn-success", form: 'timeline_new_link_form' %>
             </div>
           </div>

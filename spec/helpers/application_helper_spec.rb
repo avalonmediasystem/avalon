@@ -66,9 +66,17 @@ describe ApplicationHelper do
       playlist = FactoryBot.create(:playlist)
       expect(helper.lti_share_url_for(playlist)).to eq "http://test.host/users/auth/lti/callback?target_id=#{playlist.to_gid_param}"
     end
+    it 'forms a proper lti share url for playlists with access token' do
+      playlist = FactoryBot.create(:playlist, :with_access_token)
+      expect(helper.lti_share_url_for(playlist, token: playlist.access_token)).to eq "http://test.host/users/auth/lti/callback?target_id=#{playlist.to_gid_param}&token=#{playlist.access_token}"
+    end
     it 'forms a proper lti share url for timelines' do
       timeline = FactoryBot.create(:timeline)
       expect(helper.lti_share_url_for(timeline)).to eq "http://test.host/users/auth/lti/callback?target_id=#{timeline.to_gid_param}"
+    end
+    it 'forms a proper lti share url for timelines with access token' do
+      timeline = FactoryBot.create(:timeline, :with_access_token)
+      expect(helper.lti_share_url_for(timeline, token: timeline.access_token)).to eq "http://test.host/users/auth/lti/callback?target_id=#{timeline.to_gid_param}&token=#{timeline.access_token}"
     end
   end
 

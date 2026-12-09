@@ -41,7 +41,7 @@ module ApplicationHelper
     end
   end
 
-  def lti_share_url_for(obj, _opts = {})
+  def lti_share_url_for(obj, opts = {})
     if obj.nil? || Avalon::Authentication::Providers.none? { |p| p[:provider] == :lti }
       return I18n.t('share.empty_lti_share_url')
     end
@@ -51,7 +51,7 @@ module ApplicationHelper
              when Playlist then obj.to_gid_param
              when Timeline then obj.to_gid_param
              end
-    user_omniauth_callback_lti_url(target_id: target)
+    user_omniauth_callback_lti_url(target_id: target, **opts)
   end
 
   def image_for(document)
