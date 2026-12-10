@@ -144,6 +144,21 @@ OptionParser.new do |parser|
     options[:verbose] = v
   end
 
+  parser.on("--fedora-authentication USER,PASS", Array, 'Credentials to authenticate with Fedora') do |fa|
+    raise OptionParser::InvalidArgument, "Fedora username and password must be provided" if fa.length != 2
+    options[:fedora_auth] = fa
+  end
+
+  parser.on("--solr-authentication USER,PASS", Array, 'Credentials to authenticate with Solr') do |sa|
+    raise OptionParser::InvalidArgument, "Solr username and password must be provided" if sa.length != 2
+    options[:solr_auth] = sa
+  end
+
+  parser.on("--read-solr-authentication USER,PASS", Array, 'Credentials to authenticate with the Solr connection to read from') do |rsa|
+    raise OptionParser::InvalidArgument, "Read Solr username and password must be provided" if rsa.length != 2
+    options[:read_solr_auth] = rsa
+  end
+
   parser.on("-h", "--help", "Prints this help") do
     puts parser
     exit
@@ -154,10 +169,20 @@ puts "#{DateTime.now} Starting..." if options[:verbose]
 
 solr_url = options[:solr_url]
 solr_url ||= ENV['SOLR_URL']
-solr = ActiveFedora::SolrService.new(url: solr_url)
+solr = if options[:solr_auth]
+         solr_user, solr_pass = options[:solr_auth]
+         ActiveFedora::SolrService.new(url: solr_url, basic_auth: { user: solr_user, password: solr_pass })
+       else
+         ActiveFedora::SolrService.new(url: solr_url)
+       end
 
 read_solr_url = options[:read_solr_url]
-read_solr = ActiveFedora::SolrService.new(url: read_solr_url) if read_solr_url.present?
+read_solr = if read_solr_url.present? && options[:read_solr_auth].present?
+              read_solr_user, read_solr_pass = options[:read_solr_auth]
+              ActiveFedora::SolrService.new(url: read_solr_url, basic_auth: { user: read_solr_user, password: read_solr_pass })
+            elsif read_solr_url.present?
+              ActiveFedora::SolrService.new(url: read_solr_url)
+            end
 
 require 'sequel'
 if options[:dry_run]
@@ -228,6 +253,7 @@ unless options[:skip_identification]
   else
     require 'httpx'
     http = HTTPX.plugin(:stream)
+    http = http.plugin(:basic_auth).basic_auth(*options[:fedora_auth]) if options[:fedora_auth]
     http = http.with(headers: { "prefer" => "return=representation; include=\"http://www.w3.org/ns/ldp#PreferContainment\"; omit=\"http://www.w3.org/ns/ldp#PreferMembership\"", "accept" => "application/n-triples, */*;q=0.5" })
 
     unless options[:skip_root_node]
