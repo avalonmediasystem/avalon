@@ -286,8 +286,8 @@ unless options[:skip_reindexing]
   softCommit = true
   uris_to_skip = [/\/poster$/, /\/thumbnail$/, /\/waveform$/, /\/captions$/, /\/structuralMetadata$/]
 
-  models_for_all = DB[:reindexing_nodes].map(:model).uniq - ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Collection"]
-  model_prioritization = options[:only_models] || ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Collection", models_for_all]
+  models_for_all = DB[:reindexing_nodes].map(:model).uniq - ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Unit", "Admin::Collection"]
+  model_prioritization = options[:only_models] || ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Unit", "Admin::Collection", models_for_all]
 
   model_prioritization.each do |model|
     items_for_reindexing_relation = items.where(state: "waiting reindex", model: model).limit(reindex_limit).map(:uri)
@@ -316,7 +316,7 @@ unless options[:skip_reindexing]
           batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
           batch_uris << uri
           # Handle speedy_af indexing
-          if obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection)
+          if obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection) || obj.is_a?(Admin::Unit)
             obj.declared_attached_files.each_pair do |_name, file|
               next if file.blank?
               file_doc = file.to_solr({}, external_index: true) if file.respond_to?(:update_external_index)
@@ -353,7 +353,7 @@ unless options[:skip_reindexing]
           batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
           batch_uris << uri
           # Handle speedy_af indexing
-          if obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection)
+          if obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection) || obj.is_a?(Admin::Unit)
             obj.declared_attached_files.each_pair do |_name, file|
               next if file.blank?
               file_doc = file.to_solr({}, external_index: true) if file.respond_to?(:update_external_index)
