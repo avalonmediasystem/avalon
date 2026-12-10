@@ -191,8 +191,10 @@ items = DB[:reindexing_nodes]
 
 unless options[:skip_identification]
   if options[:read_solr_url]
+    # Skip supplemental files because they are not stored in Fedora
+    # Skip indexed files and structural metadata because they are not Fedora::Base objects
     # Paginate this to avoid having one really large request?
-    query = "has_model_ssim:[* TO *]"
+    query = "has_model_ssim:[* TO *] AND -has_model_ssim:(SupplementalFile OR IndexedFile OR StructuralMetadata)"
     if options[:delta]
       last_updated_at = items.order(:updated_at).last[:updated_at]
       query += " AND timestamp:[#{(last_updated_at - 1.day).utc.iso8601} TO *]"
