@@ -89,12 +89,9 @@ class Derivative < ActiveFedora::Base
 
   alias_method :'_location_url', :'location_url'
   def location_url
-    if managed
-      path = Addressable::URI.parse(absolute_location).path
-      Avalon::StreamMapper.stream_path(path)
-    else
-      _location_url
-    end
+    return nil unless absolute_location.present?
+    path = managed ? Addressable::URI.parse(absolute_location).path : absolute_location
+    Avalon::StreamMapper.stream_path(path)
   rescue
     nil
   end
@@ -106,11 +103,7 @@ class Derivative < ActiveFedora::Base
 
   def to_solr
     super.tap do |solr_doc|
-      solr_doc['stream_path_ssi'] = if location_url&.start_with?("rtmp")
-                                      location_url.split(/:/).last
-                                    else
-                                      location_url
-                                    end
+      solr_doc['stream_path_ssi'] = location_url
       solr_doc['format_sim'] = self.format
     end
   end

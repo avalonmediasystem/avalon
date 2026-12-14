@@ -68,6 +68,14 @@ streaming:
   # server then uses to make auth callbacks.  This is useful to allow the streaming server to use
   # an alternate address (like an internal firewalled address) for avalon than the public address
   # auth_referer: http://127.0.0.1:3000
+  # In some cases the content_path used by the streaming server is different than when a file was
+  # ingested.  Avalon assumes that streaming derivatives will live at content_path and that the metadata
+  # reflects this but it can be time consuming to migrate all of these old paths stored in fedora.
+  # Alternatively you can add old content base paths to this setting and avalon will map streaming
+  # paths correctly.  The content will still need to be accessible in Settings.streaming.content_path
+  # but you won't have to update any of the metadata.
+  # content_base_paths:
+  #   - '/alternative/base/content/path'
 redis:
   url: 'redis://localhost:6379/0'
 groups:
