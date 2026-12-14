@@ -165,6 +165,298 @@ OptionParser.new do |parser|
   end
 end.parse!
 
+# Methods for identification step
+class Identification
+  attr_reader :items, :options
+
+  def initialize(items, options)
+    @items = items
+    @options = options
+  end
+
+  def execute
+    if options[:read_solr_url]
+      read_from_solr
+    else
+      read_from_fedora
+    end
+
+    puts "#{DateTime.now} Finished identifying nodes. #{items.where(state: 'waiting reindex').count} flagged for reindexing." if options[:verbose]
+    puts "#{DateTime.now} #{items.where(state: 'waiting deletion').count} flagged for deletion." if options[:verbose] && options[:delta]
+  end
+
+  private
+
+  def calculate_delta
+    already_deleted_uris = items.where(state: ["waiting deletion", "deleted"]).order(:uri).distinct(:uri).select(:uri).pluck(:uri)
+    already_indexed_uris = items.order(:uri).distinct(:uri).select(:uri).pluck(:uri)
+    ids = options[:read_solr].conn.get("select", params: { q: "has_model_ssim:[* TO *]", qt: 'standard', fl: ["id"], sort: "id asc", rows: 1_000_000_000 })["response"]["docs"].pluck("id")
+    uris = ids.collect { |id| ActiveFedora::Base.id_to_uri(id) }
+    uris_to_delete = already_indexed_uris - already_deleted_uris - uris
+    items.import([:uri, :state, :state_changed_at], uris_to_delete.product([["waiting deletion", DateTime.now]]).map(&:flatten), commit_every: 10_000)
+  end
+
+  def configure_http
+    require 'httpx'
+    @http = HTTPX.plugin(:stream)
+    @http = @http.plugin(:basic_auth).basic_auth(*options[:fedora_auth]) if options[:fedora_auth]
+    @http = @http.with(headers: { "prefer" => "return=representation; include=\"http://www.w3.org/ns/ldp#PreferContainment\"; omit=\"http://www.w3.org/ns/ldp#PreferMembership\"", "accept" => "application/n-triples, */*;q=0.5" })
+  end
+
+  def process_documents(docs)
+    docs.map do |doc|
+      standardize_document(doc)
+    end
+
+    docs.reject! do |doc|
+      # Skip those that are already waiting reindex
+      items.where(uri: doc["id"], state: "waiting reindex").any? ||
+        # Skip those which haven't changed
+        items.where(uri: doc["id"]).where(Sequel.lit('updated_at >= ?', doc["timestamp"])).any?
+    end
+
+    docs
+  end
+
+  def read_from_fedora
+    configure_http
+
+    retrieve_root_node unless options[:skip_root_node]
+
+    # Iteratively walk through the graph
+    while items.where(state: "identified").count.positive?
+      puts "#{DateTime.now} Recursing down the graph..." if options[:verbose]
+      items.where(state: "identified").map(:uri).each do |uri|
+        tree_walk(uri)
+      rescue Exception => e
+        puts "#{DateTime.now} Error reading #{uri}: #{e.message}"
+      end
+    end
+  end
+
+  def read_from_solr
+    # Skip supplemental files because they are not stored in Fedora
+    # Skip indexed files and structural metadata because they are not Fedora::Base objects
+    # Paginate this to avoid having one really large request?
+    query = "has_model_ssim:[* TO *] AND -has_model_ssim:(SupplementalFile OR IndexedFile OR StructuralMetadata)"
+    if options[:delta]
+      last_updated_at = items.order(:updated_at).last[:updated_at]
+      query += " AND timestamp:[#{(last_updated_at - 1.day).utc.iso8601} TO *]"
+    end
+    docs = options[:read_solr].conn.get("select", params: { q: query, qt: 'standard', fl: ["id", "timestamp", "has_model_ssim"], rows: 1_000_000_000 })["response"]["docs"]
+
+    docs = process_documents(docs)
+
+    items.import([:uri, :updated_at, :model, :state, :state_changed_at], docs.map(&:values).product([["waiting reindex", DateTime.now]]).map(&:flatten), commit_every: 10_000)
+
+    calculate_delta if options[:delta]
+  end
+
+  def retrieve_root_node
+    response = @http.get(ActiveFedora.fedora.base_uri, stream: true)
+    response.each_line do |line|
+      next unless /ldp#contains> <(?<uri>.*)> \.$/ =~ line
+      items.insert(uri: uri, state: "identified", state_changed_at: DateTime.now) unless items.where(uri: uri, state: "identified").any?
+      # Enqueue background job to do next pass on uri?
+    end
+
+    puts "#{DateTime.now} Found #{items.where(state: 'identified').count} nodes as children of root node." if options[:verbose]
+  end
+
+  def set_state(uri)
+    if !options[:force] && items.where(uri: uri, state: "processed").any? { |item| item[:updated_at] >= updated_at }
+      "processed"
+    else
+      "waiting reindex"
+    end
+  end
+
+  def standardize_document(doc)
+    # Need to transform ids into uris to match what we get from crawling fedora
+    doc["id"] = ActiveFedora::Base.id_to_uri(doc["id"])
+    # Need to transform timestamps into DateTime objects
+    doc["timestamp"] = DateTime.parse(doc["timestamp"])
+    model = doc["has_model_ssim"]&.first
+    doc["model"] = model if model
+    doc.delete("has_model_ssim")
+  end
+
+  def tree_walk(uri)
+    updated_at = nil
+    model = nil
+    children = []
+    response = @http.get(uri, stream: true)
+    response.each_line do |line|
+      if /repository#lastModified> "(?<last_modified>.*)"/ =~ line
+        updated_at = DateTime.parse(last_modified)
+      elsif /model#hasModel> "(?<has_model>.*)"/ =~ line
+        model = has_model
+      elsif /ldp#contains> <(?<child_uri>.*)> \.$/ =~ line
+        children << child_uri
+      end
+    end
+    if model.nil?
+      # Remove from list if not an AF::Base object
+      items.where(uri: uri).delete
+    else
+      children.each { |child_uri| items.insert(uri: child_uri, state: "identified", state_changed_at: DateTime.now) unless items.where(uri: child_uri, state: "identified").any? }
+
+      state = set_state(uri)
+      items.where(uri: uri, state: "identified").update(updated_at: updated_at, model: model, state: state, state_changed_at: DateTime.now)
+    end
+  end
+end
+
+class Reindex
+  attr_reader :items, :options, :reindex_limit, :batch_size, :softCommit, :uris_to_skip, :solr
+
+  def initialize(items, options)
+    @items = items
+    @options = options
+    @reindex_limit = options[:reindex_limit] || nil
+    @batch_size = options[:batch_size] || 50
+    @softCommit = true
+    @uris_to_skip = [/\/poster$/, /\/thumbnail$/, /\/waveform$/, /\/captions$/, /\/structuralMetadata$/]
+    @solr = options[:solr]
+    @batch = []
+    @batch_uris = []
+  end
+
+  def execute
+    model_prioritization.each do |model|
+      items_for_reindexing_relation = items.where(state: "waiting reindex", model: model).limit(reindex_limit).map(:uri)
+
+      if reindex_limit
+        puts "#{DateTime.now} Attempting reindex of #{reindex_limit} #{model} nodes out of #{items.where(state: 'waiting reindex', model: model).count}." if options[:verbose]
+        @reindex_limit -= items_for_reindexing_relation.count
+      elsif options[:verbose]
+        puts "#{DateTime.now} Attempting reindex of #{items.where(state: 'waiting reindex', model: model).count} #{model} nodes."
+      end
+
+      if options[:parallel_indexing]
+        parallel_index(items_for_reindexing_relation)
+      else
+        single_thread_index(items_for_reindexing_relation)
+      end
+    end
+
+    if options[:delta]
+      begin
+        puts "#{DateTime.now} Attempting deletion of #{items.where(state: 'waiting deletion').count} nodes." if options[:verbose]
+        ids = items.where(state: "waiting deletion").map(:uri).collect { |uri| ActiveFedora::Base.uri_to_id(uri) }
+        if ids.present?
+          solr.conn.delete_by_id(ids)
+          solr.conn.commit
+          items.where(state: "waiting deletion").update(state: "deleted", state_changed_at: DateTime.now)
+        end
+      rescue Exception => e
+        puts "#{DateTime.now} Error adding #{uri} to batch: #{e.message}"
+        puts e.backtrace if options[:verbose]
+        items.where(state: "waiting deletion").update(state: "errored", state_changed_at: DateTime.now)
+      end
+    end
+
+    # Do a final hard commit and optimize
+    solr.conn.commit
+    solr.conn.optimize
+  end
+
+  private
+
+  def add_to_batch(obj, uri)
+    @batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
+    @batch_uris << uri
+  end
+
+  def handle_batch_error(uri, error)
+    puts "#{DateTime.now} Error adding #{uri} to batch: #{error.message}"
+    puts error.backtrace if options[:verbose]
+    @batch_uris -= [uri]
+    @batch.compact!
+    @batch.delete_if { |doc| ActiveFedora::Base.uri_to_id(uri) == doc[:id] }
+    # Need to worry about removing masterfile attached files from the batch as well?
+    items.where(uri: uri, state: "waiting reindex").update(state: "errored", state_changed_at: DateTime.now)
+  end
+
+  def model_prioritization
+    models_for_all = items.map(:model).uniq - ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Unit", "Admin::Collection"]
+    options[:only_models] || ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Unit", "Admin::Collection", models_for_all]
+  end
+
+  def parallel_index(items_for_reindexing)
+    require 'parallel'
+    require 'ruby-progressbar'
+
+    Parallel.each(items_for_reindexing.each_slice(batch_size), in_threads: options[:parallel_threads] || 10, progress: "Reindexing") do |uris|
+      uris.each do |uri|
+        if uris_to_skip.any? { |pattern| uri =~ pattern }
+          items.where(uri: uri, state: "waiting reindex").update(state: "skipped", state_changed_at: DateTime.now)
+          next
+        end
+        obj = ActiveFedora::Base.find(ActiveFedora::Base.uri_to_id(uri))
+        add_to_batch(obj, uri)
+        # Handle speedy_af indexing
+        speedy_af_indexing(obj)
+      rescue Exception => e
+        handle_batch_error(uri, e)
+        next
+      end
+
+      begin
+        process_batch
+      rescue Exception => e
+        puts "#{DateTime.now} Error persisting batch to solr: #{e.message}"
+        puts e.backtrace if options[:verbose]
+        items.where(uri: @batch_uris, state: "waiting reindex").update(state: "errored", state_changed_at: DateTime.now)
+      end
+    end
+  end
+
+  def process_batch
+    solr.conn.add(@batch, params: { softCommit: softCommit }) unless options[:dry_run]
+    items.where(uri: @batch_uris, state: "waiting reindex").update(state: "processed", state_changed_at: DateTime.now)
+  end
+
+  def single_thread_index(items_for_reindexing)
+    items_for_reindexing.each do |uri|
+      begin
+        obj = ActiveFedora::Base.find(ActiveFedora::Base.uri_to_id(uri))
+        add_to_batch(obj, uri)
+        # Handle speedy_af indexing
+        speedy_af_indexing(obj)
+      rescue Exception => e
+        handle_batch_error(uri, e)
+        next
+      end
+
+      if (@batch.count % @batch_size).zero?
+        process_batch
+        @batch.clear
+        @batch_uris.clear
+        puts "#{DateTime.now} #{items.where(state: 'processed').count} processed" if options[:verbose]
+      end
+    end
+
+    return if @batch.blank?
+
+    process_batch
+    @batch.clear
+    @batch_uris.clear
+  end
+
+  def speedy_af_indexing(obj)
+    return unless obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection) || obj.is_a?(Admin::Unit)
+
+    obj.declared_attached_files.each_pair do |_name, file|
+      next if file.blank?
+      file_doc = file.to_solr({}, external_index: true) if file.respond_to?(:update_external_index)
+      file_doc[:uri_ss] = file_doc[:uri_ss].sub(ActiveFedora.fedora_config.credentials[:url], options[:file_fedora_url]) if options[:file_fedora_url].present? && file.is_a?(IndexedFile)
+      @batch << file_doc
+    end
+  end
+end
+
+# Environment Setup
 puts "#{DateTime.now} Starting..." if options[:verbose]
 
 solr_url = options[:solr_url]
@@ -214,229 +506,9 @@ unless DB.tables.include? :reindexing_nodes
 end
 items = DB[:reindexing_nodes]
 
-unless options[:skip_identification]
-  if options[:read_solr_url]
-    # Skip supplemental files because they are not stored in Fedora
-    # Skip indexed files and structural metadata because they are not Fedora::Base objects
-    # Paginate this to avoid having one really large request?
-    query = "has_model_ssim:[* TO *] AND -has_model_ssim:(SupplementalFile OR IndexedFile OR StructuralMetadata)"
-    if options[:delta]
-      last_updated_at = items.order(:updated_at).last[:updated_at]
-      query += " AND timestamp:[#{(last_updated_at - 1.day).utc.iso8601} TO *]"
-    end
-    docs = read_solr.conn.get("select", params: { q: query, qt: 'standard', fl: ["id", "timestamp", "has_model_ssim"], rows: 1_000_000_000 })["response"]["docs"]
-    docs.map do |doc|
-      # Need to transform ids into uris to match what we get from crawling fedora
-      doc["id"] = ActiveFedora::Base.id_to_uri(doc["id"])
-      # Need to transform timestamps into DateTime objects
-      doc["timestamp"] = DateTime.parse(doc["timestamp"])
-      model = doc["has_model_ssim"]&.first
-      doc["model"] = model if model
-      doc.delete("has_model_ssim")
-    end
-    docs.reject! do |doc|
-      # Skip those that are already waiting reindex
-      items.where(uri: doc["id"], state: "waiting reindex").any? ||
-        # Skip those which haven't changed
-        items.where(uri: doc["id"]).where(Sequel.lit('updated_at >= ?', doc["timestamp"])).any?
-    end
-    items.import([:uri, :updated_at, :model, :state, :state_changed_at], docs.map(&:values).product([["waiting reindex", DateTime.now]]).map(&:flatten), commit_every: 10_000)
+# Execution
+Identification.new(items, options.merge(read_solr: read_solr)).execute unless options[:skip_identification]
 
-    if options[:delta]
-      already_deleted_uris = items.where(state: ["waiting deletion", "deleted"]).order(:uri).distinct(:uri).select(:uri).pluck(:uri)
-      already_indexed_uris = items.order(:uri).distinct(:uri).select(:uri).pluck(:uri)
-      solr_ids = read_solr.conn.get("select", params: { q: "has_model_ssim:[* TO *]", qt: 'standard', fl: ["id"], sort: "id asc", rows: 1_000_000_000 })["response"]["docs"].pluck("id")
-      solr_uris = solr_ids.collect { |id| ActiveFedora::Base.id_to_uri(id) }
-      uris_to_delete = already_indexed_uris - already_deleted_uris - solr_uris
-      items.import([:uri, :state, :state_changed_at], uris_to_delete.product([["waiting deletion", DateTime.now]]).map(&:flatten), commit_every: 10_000)
-    end
-  else
-    require 'httpx'
-    http = HTTPX.plugin(:stream)
-    http = http.plugin(:basic_auth).basic_auth(*options[:fedora_auth]) if options[:fedora_auth]
-    http = http.with(headers: { "prefer" => "return=representation; include=\"http://www.w3.org/ns/ldp#PreferContainment\"; omit=\"http://www.w3.org/ns/ldp#PreferMembership\"", "accept" => "application/n-triples, */*;q=0.5" })
-
-    unless options[:skip_root_node]
-      response = http.get(ActiveFedora.fedora.base_uri, stream: true)
-      response.each_line do |line|
-        next unless /ldp#contains> <(?<uri>.*)> \.$/ =~ line
-        items.insert(uri: uri, state: "identified", state_changed_at: DateTime.now) unless items.where(uri: uri, state: "identified").any?
-        # Enqueue background job to do next pass on uri?
-      end
-
-      puts "#{DateTime.now} Found #{items.where(state: 'identified').count} nodes as children of root node." if options[:verbose]
-    end
-
-    # Iteratively walk through the graph
-    while items.where(state: "identified").count.positive?
-      puts "#{DateTime.now} Recursing down the graph..." if options[:verbose]
-      items.where(state: "identified").map(:uri).each do |uri|
-        updated_at = nil
-        model = nil
-        children = []
-        response = http.get(uri, stream: true)
-        response.each_line do |line|
-          if /repository#lastModified> "(?<last_modified>.*)"/ =~ line
-            updated_at = DateTime.parse(last_modified)
-          elsif /model#hasModel> "(?<has_model>.*)"/ =~ line
-            model = has_model
-          elsif /ldp#contains> <(?<child_uri>.*)> \.$/ =~ line
-            children << child_uri
-          end
-        end
-        if model.nil?
-          # Remove from list if not an AF::Base object
-          items.where(uri: uri).delete
-        else
-          children.each { |child_uri| items.insert(uri: child_uri, state: "identified", state_changed_at: DateTime.now) unless items.where(uri: child_uri, state: "identified").any? }
-
-          state = if !options[:force] && items.where(uri: uri, state: "processed").any? { |item| item[:updated_at] >= updated_at }
-                    "processed"
-                  else
-                    "waiting reindex"
-                  end
-          items.where(uri: uri, state: "identified").update(updated_at: updated_at, model: model, state: state, state_changed_at: DateTime.now)
-        end
-      rescue Exception => e
-        puts "#{DateTime.now} Error reading #{uri}: #{e.message}"
-      end
-    end
-  end
-
-  puts "#{DateTime.now} Finished identifying nodes. #{items.where(state: 'waiting reindex').count} flagged for reindexing." if options[:verbose]
-  puts "#{DateTime.now} #{items.where(state: 'waiting deletion').count} flagged for deletion." if options[:verbose] && options[:delta]
-end
-
-# Re-index
-unless options[:skip_reindexing]
-  reindex_limit = options[:reindex_limit] || nil
-  batch_size = options[:batch_size] || 50
-  softCommit = true
-  uris_to_skip = [/\/poster$/, /\/thumbnail$/, /\/waveform$/, /\/captions$/, /\/structuralMetadata$/]
-
-  models_for_all = DB[:reindexing_nodes].map(:model).uniq - ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Unit", "Admin::Collection"]
-  model_prioritization = options[:only_models] || ["Hydra::AccessControl", "Hydra::AccessControls::Permission", "Admin::Unit", "Admin::Collection", models_for_all]
-
-  model_prioritization.each do |model|
-    items_for_reindexing_relation = items.where(state: "waiting reindex", model: model).limit(reindex_limit).map(:uri)
-
-    if reindex_limit
-      puts "#{DateTime.now} Attempting reindex of #{reindex_limit} #{model} nodes out of #{items.where(state: 'waiting reindex', model: model).count}." if options[:verbose]
-      reindex_limit -= items_for_reindexing_relation.count
-    elsif options[:verbose]
-      puts "#{DateTime.now} Attempting reindex of #{items.where(state: 'waiting reindex', model: model).count} #{model} nodes."
-    end
-
-    if options[:parallel_indexing]
-      require 'parallel'
-      require 'ruby-progressbar'
-
-      Parallel.each(items_for_reindexing_relation.each_slice(batch_size), in_threads: options[:parallel_threads] || 10, progress: "Reindexing") do |uris|
-        batch = []
-        batch_uris = []
-
-        uris.each do |uri|
-          if uris_to_skip.any? { |pattern| uri =~ pattern }
-            items.where(uri: uri, state: "waiting reindex").update(state: "skipped", state_changed_at: DateTime.now)
-            next
-          end
-          obj = ActiveFedora::Base.find(ActiveFedora::Base.uri_to_id(uri))
-          batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
-          batch_uris << uri
-          # Handle speedy_af indexing
-          if obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection) || obj.is_a?(Admin::Unit)
-            obj.declared_attached_files.each_pair do |_name, file|
-              next if file.blank?
-              file_doc = file.to_solr({}, external_index: true) if file.respond_to?(:update_external_index)
-              file_doc[:uri_ss] = file_doc[:uri_ss].sub(ActiveFedora.fedora_config.credentials[:url], options[:file_fedora_url]) if options[:file_fedora_url].present? && file.is_a?(IndexedFile)
-              batch << file_doc
-            end
-          end
-        rescue Exception => e
-          puts "#{DateTime.now} Error adding #{uri} to batch: #{e.message}"
-          puts e.backtrace if options[:verbose]
-          batch_uris -= [uri]
-          batch.compact!
-          batch.delete_if { |doc| ActiveFedora::Base.uri_to_id(uri) == doc[:id] }
-          # Need to worry about removing masterfile attached files from the batch as well?
-          items.where(uri: uri, state: "waiting reindex").update(state: "errored", state_changed_at: DateTime.now)
-          next
-        end
-
-        begin
-          solr.conn.add(batch, params: { softCommit: softCommit }) unless options[:dry_run]
-          items.where(uri: batch_uris, state: "waiting reindex").update(state: "processed", state_changed_at: DateTime.now)
-        rescue Exception => e
-          puts "#{DateTime.now} Error persisting batch to solr: #{e.message}"
-          puts e.backtrace if options[:verbose]
-          items.where(uri: batch_uris, state: "waiting reindex").update(state: "errored", state_changed_at: DateTime.now)
-        end
-      end
-    else
-      batch = []
-      batch_uris = []
-      items_for_reindexing_relation.each do |uri|
-        begin
-          obj = ActiveFedora::Base.find(ActiveFedora::Base.uri_to_id(uri))
-          batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
-          batch_uris << uri
-          # Handle speedy_af indexing
-          if obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection) || obj.is_a?(Admin::Unit)
-            obj.declared_attached_files.each_pair do |_name, file|
-              next if file.blank?
-              file_doc = file.to_solr({}, external_index: true) if file.respond_to?(:update_external_index)
-              file_doc[:uri_ss] = file_doc[:uri_ss].sub(ActiveFedora.fedora_config.credentials[:url], options[:file_fedora_url]) if options[:file_fedora_url].present? && file.is_a?(IndexedFile)
-              batch << file_doc
-            end
-          end
-        rescue Exception => e
-          puts "#{DateTime.now} Error adding #{uri} to batch: #{e.message}"
-          puts e.backtrace if options[:verbose]
-          batch_uris -= [uri]
-          batch.compact!
-          batch.delete_if { |doc| ActiveFedora::Base.uri_to_id(uri) == doc[:id] }
-          # Need to worry about removing masterfile attached files from the batch as well?
-          items.where(uri: uri, state: "waiting reindex").update(state: "errored", state_changed_at: DateTime.now)
-          next
-        end
-
-        if (batch.count % batch_size).zero?
-          solr.conn.add(batch, params: { softCommit: softCommit }) unless options[:dry_run]
-          items.where(uri: batch_uris, state: "waiting reindex").update(state: "processed", state_changed_at: DateTime.now)
-          batch.clear
-          batch_uris.clear
-          puts "#{DateTime.now} #{items.where(state: 'processed').count} processed" if options[:verbose]
-        end
-      end
-
-      if batch.present?
-        solr.conn.add(batch, params: { softCommit: softCommit }) unless options[:dry_run]
-        items.where(uri: batch_uris, state: "waiting reindex").update(state: "processed", state_changed_at: DateTime.now)
-        batch.clear
-        batch_uris.clear
-      end
-    end
-  end
-
-  if options[:delta]
-    begin
-      puts "#{DateTime.now} Attempting deletion of #{items.where(state: 'waiting deletion').count} nodes." if options[:verbose]
-      ids = items.where(state: "waiting deletion").map(:uri).collect { |uri| ActiveFedora::Base.uri_to_id(uri) }
-      if ids.present?
-        solr.conn.delete_by_id(ids)
-        solr.conn.commit
-        items.where(state: "waiting deletion").update(state: "deleted", state_changed_at: DateTime.now)
-      end
-    rescue Exception => e
-      puts "#{DateTime.now} Error adding #{uri} to batch: #{e.message}"
-      puts e.backtrace if options[:verbose]
-      items.where(state: "waiting deletion").update(state: "errored", state_changed_at: DateTime.now)
-    end
-  end
-
-  # Do a final hard commit and optimize
-  solr.conn.commit
-  solr.conn.optimize
-end
+Reindex.new(items, options.merge(solr: solr)).execute unless options[:skip_reindexing]
 
 puts "#{DateTime.now} Completed" if options[:verbose]
