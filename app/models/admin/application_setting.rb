@@ -53,8 +53,8 @@ class Admin::ApplicationSetting < ApplicationRecord
     def intercom_default
       {
         default: {
-          url: nil,
-          api_token: nil,
+          url: "https://intercom.example.edu",
+          api_token: "token",
           import_bib_record: true,
           publish: false,
           remove_identifiers: false,
