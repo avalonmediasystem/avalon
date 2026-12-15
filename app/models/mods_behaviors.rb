@@ -199,6 +199,7 @@ module ModsBehaviors
   end
 
   def gather_years(date)
+    return ['Unknown'] if date == 'unknown/unknown' # In edtf 3.2.0 this parses correctly but parses to nil in all subsequent versions so handling this special case here
     parsed = Date.edtf(date)
     return Array.new if parsed.nil?
     years =
