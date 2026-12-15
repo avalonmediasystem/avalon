@@ -45,6 +45,7 @@ module Avalon
 
     config.active_job.queue_adapter = :sidekiq
 
+    config.action_dispatch.cookies_same_site_protection = :none
     config.action_dispatch.default_headers = { 'X-Frame-Options' => 'ALLOWALL' }
 
     # We have a number of serializers in place that have not previously had a :coder defined.
