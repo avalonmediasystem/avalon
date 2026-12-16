@@ -318,8 +318,6 @@ class Reindex
     @softCommit = true
     @uris_to_skip = [/\/poster$/, /\/thumbnail$/, /\/waveform$/, /\/captions$/, /\/structuralMetadata$/]
     @solr = options[:solr]
-    @batch = []
-    @batch_uris = []
   end
 
   def execute
@@ -363,17 +361,17 @@ class Reindex
 
   private
 
-  def add_to_batch(obj, uri)
-    @batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
-    @batch_uris << uri
+  def add_to_batch(obj, uri, batch, batch_uris)
+    batch << (obj.is_a?(MediaObject) ? obj.to_solr(include_child_fields: true) : obj.to_solr)
+    batch_uris << uri
   end
 
-  def handle_batch_error(uri, error)
+  def handle_batch_error(uri, error, batch, batch_uris)
     puts "#{DateTime.now} Error adding #{uri} to batch: #{error.message}"
     puts error.backtrace if options[:verbose]
-    @batch_uris -= [uri]
-    @batch.compact!
-    @batch.delete_if { |doc| ActiveFedora::Base.uri_to_id(uri) == doc[:id] }
+    batch_uris.delete(uri)
+    batch.compact!
+    batch.delete_if { |doc| ActiveFedora::Base.uri_to_id(uri) == doc[:id] }
     # Need to worry about removing masterfile attached files from the batch as well?
     items.where(uri: uri, state: "waiting reindex").update(state: "errored", state_changed_at: DateTime.now)
   end
@@ -388,22 +386,25 @@ class Reindex
     require 'ruby-progressbar'
 
     Parallel.each(items_for_reindexing.each_slice(batch_size), in_threads: options[:parallel_threads] || 10, progress: "Reindexing") do |uris|
+      batch = []
+      batch_uris = []
+
       uris.each do |uri|
         if uris_to_skip.any? { |pattern| uri =~ pattern }
           items.where(uri: uri, state: "waiting reindex").update(state: "skipped", state_changed_at: DateTime.now)
           next
         end
         obj = ActiveFedora::Base.find(ActiveFedora::Base.uri_to_id(uri))
-        add_to_batch(obj, uri)
+        add_to_batch(obj, uri, batch, batch_uris)
         # Handle speedy_af indexing
-        speedy_af_indexing(obj)
+        speedy_af_indexing(obj, batch)
       rescue Exception => e
-        handle_batch_error(uri, e)
+        handle_batch_error(uri, e, batch, batch_uris)
         next
       end
 
       begin
-        process_batch
+        process_batch(batch, batch_uris)
       rescue Exception => e
         puts "#{DateTime.now} Error persisting batch to solr: #{e.message}"
         puts e.backtrace if options[:verbose]
@@ -412,46 +413,49 @@ class Reindex
     end
   end
 
-  def process_batch
-    solr.conn.add(@batch, params: { softCommit: softCommit }) unless options[:dry_run]
-    items.where(uri: @batch_uris, state: "waiting reindex").update(state: "processed", state_changed_at: DateTime.now)
+  def process_batch(batch, batch_uris)
+    solr.conn.add(batch, params: { softCommit: softCommit }) unless options[:dry_run]
+    items.where(uri: batch_uris, state: "waiting reindex").update(state: "processed", state_changed_at: DateTime.now)
   end
 
   def single_thread_index(items_for_reindexing)
+    batch = []
+    batch_uris = []
+
     items_for_reindexing.each do |uri|
       begin
         obj = ActiveFedora::Base.find(ActiveFedora::Base.uri_to_id(uri))
-        add_to_batch(obj, uri)
+        add_to_batch(obj, uri, batch, batch_uris)
         # Handle speedy_af indexing
-        speedy_af_indexing(obj)
+        speedy_af_indexing(obj, batch)
       rescue Exception => e
-        handle_batch_error(uri, e)
+        handle_batch_error(uri, e, batch, batch_uris)
         next
       end
 
-      if (@batch.count % @batch_size).zero?
-        process_batch
-        @batch.clear
-        @batch_uris.clear
+      if (batch.count % batch_size).zero?
+        process_batch(batch, batch_uris)
+        batch.clear
+        batch_uris.clear
         puts "#{DateTime.now} #{items.where(state: 'processed').count} processed" if options[:verbose]
       end
     end
 
-    return if @batch.blank?
+    return if batch.blank?
 
-    process_batch
-    @batch.clear
-    @batch_uris.clear
+    process_batch(batch, batch_uris)
+    batch.clear
+    batch_uris.clear
   end
 
-  def speedy_af_indexing(obj)
+  def speedy_af_indexing(obj, batch)
     return unless obj.is_a?(MasterFile) || obj.is_a?(Admin::Collection) || obj.is_a?(Admin::Unit)
 
     obj.declared_attached_files.each_pair do |_name, file|
       next if file.blank?
       file_doc = file.to_solr({}, external_index: true) if file.respond_to?(:update_external_index)
       file_doc[:uri_ss] = file_doc[:uri_ss].sub(ActiveFedora.fedora_config.credentials[:url], options[:file_fedora_url]) if options[:file_fedora_url].present? && file.is_a?(IndexedFile)
-      @batch << file_doc
+      batch << file_doc
     end
   end
 end
