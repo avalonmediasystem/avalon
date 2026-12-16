@@ -24,12 +24,14 @@
 # There are two phases to this process: identification and reindexing
 #
 # Identification populates the database with a row for each object to be reindexed.  The source for this information
-# can be either a treewalk of the Fedora repository or the existing solr instance.  (While the existing solr instance
+# can be either a treewalk of the Fedora repository, the OCFL data, or the existing solr instance.  (While the existing solr instance
 # is not the system of record it may be the only option if the Fedora instance is too large to be performant and leads
 # to timeout issues.  It should also be noted that the fedora treewalk will probably take 100x or more than reading
-# from solr.)  If reading from a solr instance set the --read-solr-url option.  The fedora instance used for
-# reading will be the one configured for avalon.  If you need to rerun the identification step and wish to skip re-reading
-# the root node you can use the --skip-root-node option.
+# from solr. The OCFL datastore should be a middle ground, where it is faster then fedora and more authoritative than solr.)
+# If reading from a solr instance set the --read-solr-url option. If reading from ocfl set the --ocfl-root option.
+# Reading from ocfl is run in parallel by default so you may include the --parallel-threads option with it. The default is 10 threads.
+# The fedora instance used for reading will be the one configured for avalon.  If you need to rerun the identification step and wish
+# to skip re-reading the root node you can use the --skip-root-node option.
 #
 # After the identification step the database should be populated with rows that look like the following:
 #
@@ -71,6 +73,7 @@
 # 3. Run reindex delta to read from solr 6 and catch any items that have changed since step 1
 
 require 'optparse'
+require 'sequel'
 
 options = {}
 OptionParser.new do |parser|
@@ -112,6 +115,10 @@ OptionParser.new do |parser|
     options[:read_solr_url] = rs
   end
 
+  parser.on("-o", "--ocfl-root PATH", "OCFL root path to read from for identification") do |o|
+    options[:ocfl_root] = o
+  end
+
   parser.on("--reindex-limit REINDEX_LIMIT", "Limit reindexing to a set number of items") do |rl|
     options[:reindex_limit] = rl.to_i
   end
@@ -120,7 +127,7 @@ OptionParser.new do |parser|
     options[:parallel_indexing] = p
   end
 
-  parser.on("--parallel-threads THREADS", "Number of parallel threads to use for reindexing") do |pt|
+  parser.on("--parallel-threads THREADS", "Number of parallel threads to use for reindexing and OCFL tree walk") do |pt|
     options[:parallel_threads] = pt.to_i
   end
 
@@ -177,6 +184,8 @@ class Identification
   def execute
     if options[:read_solr_url]
       read_from_solr
+    elsif options[:ocfl_root]
+      read_from_ocfl
     else
       read_from_fedora
     end
@@ -187,37 +196,7 @@ class Identification
 
   private
 
-  def calculate_delta_deletion
-    already_deleted_uris = items.where(state: ["waiting deletion", "deleted"]).order(:uri).distinct(:uri).select(:uri).pluck(:uri)
-    already_indexed_uris = items.order(:uri).distinct(:uri).select(:uri).pluck(:uri)
-    ids = options[:read_solr].conn.get("select", params: { q: "has_model_ssim:[* TO *]", qt: 'standard', fl: ["id"], sort: "id asc", rows: 1_000_000_000 })["response"]["docs"].pluck("id")
-    uris = ids.collect { |id| ActiveFedora::Base.id_to_uri(id) }
-    uris_to_delete = already_indexed_uris - already_deleted_uris - uris
-    items.import([:uri, :state, :state_changed_at], uris_to_delete.product([["waiting deletion", DateTime.now]]).map(&:flatten), commit_every: 10_000)
-  end
-
-  def configure_http
-    require 'httpx'
-    @http = HTTPX.plugin(:stream)
-    @http = @http.plugin(:basic_auth).basic_auth(*options[:fedora_auth]) if options[:fedora_auth]
-    @http = @http.with(headers: { "prefer" => "return=representation; include=\"http://www.w3.org/ns/ldp#PreferContainment\"; omit=\"http://www.w3.org/ns/ldp#PreferMembership\"", "accept" => "application/n-triples, */*;q=0.5" })
-  end
-
-  def process_documents(docs)
-    docs.map do |doc|
-      standardize_document(doc)
-    end
-
-    docs.reject! do |doc|
-      # Skip those that are already waiting reindex
-      items.where(uri: doc["id"], state: "waiting reindex").any? ||
-        # Skip those which haven't changed
-        items.where(uri: doc["id"]).where(Sequel.lit('updated_at >= ?', doc["timestamp"])).any?
-    end
-
-    docs
-  end
-
+  # Fedora Methods
   def read_from_fedora
     configure_http
 
@@ -234,22 +213,11 @@ class Identification
     end
   end
 
-  def read_from_solr
-    # Skip supplemental files because they are not stored in Fedora
-    # Skip indexed files and structural metadata because they are not Fedora::Base objects
-    # Paginate this to avoid having one really large request?
-    query = "has_model_ssim:[* TO *] AND -has_model_ssim:(SupplementalFile OR IndexedFile OR StructuralMetadata)"
-    if options[:delta]
-      last_updated_at = items.order(:updated_at).last[:updated_at]
-      query += " AND timestamp:[#{(last_updated_at - 1.day).utc.iso8601} TO *]"
-    end
-    docs = options[:read_solr].conn.get("select", params: { q: query, qt: 'standard', fl: ["id", "timestamp", "has_model_ssim"], rows: 1_000_000_000 })["response"]["docs"]
-
-    docs = process_documents(docs)
-
-    items.import([:uri, :updated_at, :model, :state, :state_changed_at], docs.map(&:values).product([["waiting reindex", DateTime.now]]).map(&:flatten), commit_every: 10_000)
-
-    calculate_delta_deletion if options[:delta]
+  def configure_http
+    require 'httpx'
+    @http = HTTPX.plugin(:stream)
+    @http = @http.plugin(:basic_auth).basic_auth(*options[:fedora_auth]) if options[:fedora_auth]
+    @http = @http.with(headers: { "prefer" => "return=representation; include=\"http://www.w3.org/ns/ldp#PreferContainment\"; omit=\"http://www.w3.org/ns/ldp#PreferMembership\"", "accept" => "application/n-triples, */*;q=0.5" })
   end
 
   def retrieve_root_node
@@ -269,16 +237,6 @@ class Identification
     else
       "waiting reindex"
     end
-  end
-
-  def standardize_document(doc)
-    # Need to transform ids into uris to match what we get from crawling fedora
-    doc["id"] = ActiveFedora::Base.id_to_uri(doc["id"])
-    # Need to transform timestamps into DateTime objects
-    doc["timestamp"] = DateTime.parse(doc["timestamp"])
-    model = doc["has_model_ssim"]&.first
-    doc["model"] = model if model
-    doc.delete("has_model_ssim")
   end
 
   def tree_walk(uri)
@@ -304,6 +262,131 @@ class Identification
       state = set_state(uri, updated_at)
       items.where(uri: uri, state: "identified").update(updated_at: updated_at, model: model, state: state, state_changed_at: DateTime.now)
     end
+  end
+
+  # OCFL methods
+  # Walks an OCFL root looking for .nt files containing hasModel triples like:
+  #
+  #   <info:fedora/avr/50/ff/c3/30/50ffc330-64fe-4dd2-a534-72112ede437d> <info:fedora/fedora-system:def/model#hasModel> "Hydra::AccessControl" .
+  #
+  # The tree is walked lazily (Find.find) by a single producer thread that feeds paths into a
+  # Queue, so processing starts on the first .nt file found instead of blocking on a Dir.glob
+  # of the whole tree up front -- with 150k+ files under the root that upfront glob is itself
+  # a slow, memory-heavy stat storm. Worker threads consume the queue via Parallel.each; since
+  # each thread's work is dominated by DB I/O (batch inserts) rather than CPU, Ruby threads
+  # parallelize this fine despite the GIL.
+  def read_from_ocfl
+    require 'find'
+    require 'parallel'
+    require 'time'
+
+    # Producer: walks the tree depth-first and pushes matching paths as it finds them, rather
+    # than collecting the whole 150k+-entry tree into an array before any work can start.
+    paths = Queue.new
+    producer = Thread.new do
+      Find.find(options[:ocfl_root]) do |path|
+        paths << path if path.end_with?('.nt') && File.file?(path)
+      end
+      paths << Parallel::Stop
+    end
+    producer.abort_on_exception = true
+
+    # Consumers: Parallel recognizes a Queue (responds to #num_waiting/#pop) as a producer source
+    # and pulls from it with a blocking pop, so workers start as soon as the first path arrives.
+    Parallel.each(paths, in_threads: options[:parallel_threads] || 10) do |path|
+      batch = []
+      count = 0
+
+      each_hasmodel_match(path) do |row|
+        batch << row
+        if batch.size >= (options[:batch_size] || 50)
+          items.multi_insert(batch)
+          count += batch.size
+          batch.clear
+        end
+      end
+
+      unless batch.empty?
+        items.multi_insert(batch)
+        count += batch.size
+      end
+    end
+
+    producer.join
+  end
+
+  # Yields a { uri:, model:, updated_at:, state:, state_changed_at: } hash for each hasModel
+  # triple found in path. Pre-filtering with String#include? (a fast C substring search) before
+  # running the regex keeps this close to ripgrep's speed without shelling out.
+  def each_hasmodel_match(path)
+    has_model_line = /\A<info:fedora(\/[^>]*)>.*"([^"]*)"/
+    timestamp = Time.now.utc
+    File.foreach(path, encoding: 'BINARY') do |line|
+      next unless line.include?('hasModel')
+      next unless (match = has_model_line.match(line))
+
+      yield(
+        # The ocfl contains the uri base path, so we only need to prepend the host address
+        uri: "#{ActiveFedora.fedora.host}#{match[1]}",
+        model: match[2],
+        updated_at: timestamp,
+        state: "waiting reindex",
+        state_changed_at: timestamp
+      )
+    end
+  end
+
+  # Solr Methods
+  def read_from_solr
+    # Skip supplemental files because they are not stored in Fedora
+    # Skip indexed files and structural metadata because they are not Fedora::Base objects
+    # Paginate this to avoid having one really large request?
+    query = "has_model_ssim:[* TO *] AND -has_model_ssim:(SupplementalFile OR IndexedFile OR StructuralMetadata)"
+    if options[:delta]
+      last_updated_at = items.order(:updated_at).last[:updated_at]
+      query += " AND timestamp:[#{(last_updated_at - 1.day).utc.iso8601} TO *]"
+    end
+    docs = options[:read_solr].conn.get("select", params: { q: query, qt: 'standard', fl: ["id", "timestamp", "has_model_ssim"], rows: 1_000_000_000 })["response"]["docs"]
+
+    docs = process_documents(docs)
+
+    items.import([:uri, :updated_at, :model, :state, :state_changed_at], docs.map(&:values).product([["waiting reindex", DateTime.now]]).map(&:flatten), commit_every: 10_000)
+
+    calculate_delta_deletion if options[:delta]
+  end
+
+  def calculate_delta_deletion
+    already_deleted_uris = items.where(state: ["waiting deletion", "deleted"]).order(:uri).distinct(:uri).select(:uri).pluck(:uri)
+    already_indexed_uris = items.order(:uri).distinct(:uri).select(:uri).pluck(:uri)
+    ids = options[:read_solr].conn.get("select", params: { q: "has_model_ssim:[* TO *]", qt: 'standard', fl: ["id"], sort: "id asc", rows: 1_000_000_000 })["response"]["docs"].pluck("id")
+    uris = ids.collect { |id| ActiveFedora::Base.id_to_uri(id) }
+    uris_to_delete = already_indexed_uris - already_deleted_uris - uris
+    items.import([:uri, :state, :state_changed_at], uris_to_delete.product([["waiting deletion", DateTime.now]]).map(&:flatten), commit_every: 10_000)
+  end
+
+  def process_documents(docs)
+    docs.map do |doc|
+      standardize_document(doc)
+    end
+
+    docs.reject! do |doc|
+      # Skip those that are already waiting reindex
+      items.where(uri: doc["id"], state: "waiting reindex").any? ||
+        # Skip those which haven't changed
+        items.where(uri: doc["id"]).where(Sequel.lit('updated_at >= ?', doc["timestamp"])).any?
+    end
+
+    docs
+  end
+
+  def standardize_document(doc)
+    # Need to transform ids into uris to match what we get from crawling fedora
+    doc["id"] = ActiveFedora::Base.id_to_uri(doc["id"])
+    # Need to transform timestamps into DateTime objects
+    doc["timestamp"] = DateTime.parse(doc["timestamp"])
+    model = doc["has_model_ssim"]&.first
+    doc["model"] = model if model
+    doc.delete("has_model_ssim")
   end
 end
 
@@ -480,7 +563,6 @@ read_solr = if read_solr_url.present? && options[:read_solr_auth].present?
               ActiveFedora::SolrService.new(url: read_solr_url)
             end
 
-require 'sequel'
 if options[:dry_run]
   DB = Sequel.sqlite # memory database, requires sqlite3
 else
