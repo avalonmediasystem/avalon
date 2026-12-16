@@ -187,7 +187,7 @@ class Identification
 
   private
 
-  def calculate_delta
+  def calculate_delta_deletion
     already_deleted_uris = items.where(state: ["waiting deletion", "deleted"]).order(:uri).distinct(:uri).select(:uri).pluck(:uri)
     already_indexed_uris = items.order(:uri).distinct(:uri).select(:uri).pluck(:uri)
     ids = options[:read_solr].conn.get("select", params: { q: "has_model_ssim:[* TO *]", qt: 'standard', fl: ["id"], sort: "id asc", rows: 1_000_000_000 })["response"]["docs"].pluck("id")
@@ -249,7 +249,7 @@ class Identification
 
     items.import([:uri, :updated_at, :model, :state, :state_changed_at], docs.map(&:values).product([["waiting reindex", DateTime.now]]).map(&:flatten), commit_every: 10_000)
 
-    calculate_delta if options[:delta]
+    calculate_delta_deletion if options[:delta]
   end
 
   def retrieve_root_node
@@ -263,7 +263,7 @@ class Identification
     puts "#{DateTime.now} Found #{items.where(state: 'identified').count} nodes as children of root node." if options[:verbose]
   end
 
-  def set_state(uri)
+  def set_state(uri, updated_at)
     if !options[:force] && items.where(uri: uri, state: "processed").any? { |item| item[:updated_at] >= updated_at }
       "processed"
     else
@@ -301,7 +301,7 @@ class Identification
     else
       children.each { |child_uri| items.insert(uri: child_uri, state: "identified", state_changed_at: DateTime.now) unless items.where(uri: child_uri, state: "identified").any? }
 
-      state = set_state(uri)
+      state = set_state(uri, updated_at)
       items.where(uri: uri, state: "identified").update(updated_at: updated_at, model: model, state: state, state_changed_at: DateTime.now)
     end
   end
